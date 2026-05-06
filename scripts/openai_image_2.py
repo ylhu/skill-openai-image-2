@@ -102,8 +102,45 @@ def read_json_file(path: Path) -> dict:
         raise Image2Error(f"Could not read JSON auth file {path}: {exc}") from exc
 
 
+def _jwt_chatgpt_account_id(access_token: str) -> str | None:
+    """Extract ChatGPT account id from a Codex OAuth JWT without validating it."""
+    try:
+        parts = access_token.split(".")
+        if len(parts) < 2:
+            return None
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+        acct_id = claims.get("https://api.openai.com/auth", {}).get("chatgpt_account_id")
+        return acct_id if isinstance(acct_id, str) and acct_id else None
+    except Exception:
+        return None
+
+
+def codex_headers(access_token: str, content_type: str = "application/json") -> dict[str, str]:
+    """Headers required by chatgpt.com/backend-api/codex.
+
+    The Codex backend is fronted by Cloudflare and expects first-party Codex
+    client headers. ChatGPT-Account-ID is derived from the OAuth token when
+    present. Do not log the token.
+    """
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": content_type,
+        "User-Agent": "codex_cli_rs/0.0.0 (Hermes Agent skill-openai-image-2)",
+        "originator": "codex_cli_rs",
+    }
+    acct_id = _jwt_chatgpt_account_id(access_token)
+    if acct_id:
+        headers["ChatGPT-Account-ID"] = acct_id
+    return headers
+
+
 def candidate_codex_auth_files() -> list[Path]:
     paths: list[Path] = []
+    hermes_auth = os.environ.get("HERMES_AUTH_FILE")
+    if hermes_auth:
+        paths.append(Path(hermes_auth).expanduser())
+
     explicit = os.environ.get("CODEX_AUTH_FILE")
     if explicit:
         paths.append(Path(explicit).expanduser())
@@ -112,19 +149,26 @@ def candidate_codex_auth_files() -> list[Path]:
     if codex_home:
         paths.append(Path(codex_home).expanduser() / "auth.json")
 
-    paths.append('/opt/hermes/auth.json')
+    # Hermes Agent deployments often keep OAuth auth here.
+    paths.append(Path('/opt/data/auth.json'))
+    paths.append(Path('/opt/hermes/auth.json'))
     paths.append(Path.home() / ".codex" / "auth.json")
     return paths
 
 
-def resolve_token() -> tuple[str, str]:
+def resolve_token() -> tuple[str, str, bool, str | None]:
+    """Return (token, source, is_codex_oauth, codex_base_url)."""
     api_key = os.environ.get("OPENAI_API_KEY")
     if api_key:
-        return api_key, "OPENAI_API_KEY"
+        return api_key, "OPENAI_API_KEY", False, None
 
     access_token = os.environ.get("OPENAI_ACCESS_TOKEN")
     if access_token:
-        return access_token, "OPENAI_ACCESS_TOKEN"
+        # OPENAI_ACCESS_TOKEN can be either a regular OpenAI bearer token or a
+        # Codex/ChatGPT OAuth JWT. Treat JWT-like values as Codex OAuth so they
+        # use the Codex Responses surface rather than /v1/images/generations.
+        is_codex = bool(_jwt_chatgpt_account_id(access_token))
+        return access_token, "OPENAI_ACCESS_TOKEN", is_codex, "https://chatgpt.com/backend-api/codex" if is_codex else None
 
     for auth_file in candidate_codex_auth_files():
         try:
@@ -134,18 +178,41 @@ def resolve_token() -> tuple[str, str]:
 
         codex_api_key = data.get("OPENAI_API_KEY")
         if codex_api_key:
-            return str(codex_api_key), f"{auth_file} OPENAI_API_KEY"
+            return str(codex_api_key), f"{auth_file} OPENAI_API_KEY", False, None
 
         tokens = data.get("tokens") or {}
         codex_access_token = tokens.get("access_token")
         if codex_access_token:
-            return str(codex_access_token), f"{auth_file} tokens.access_token"
+            return str(codex_access_token), f"{auth_file} tokens.access_token", True, "https://chatgpt.com/backend-api/codex"
 
+        providers = data.get("providers") or {}
+        if isinstance(providers, dict):
+            for provider_name in ("openai-codex", "openai"):
+                provider = providers.get(provider_name) or {}
+                if isinstance(provider, dict):
+                    provider_tokens = provider.get("tokens") or {}
+                    provider_access_token = provider_tokens.get("access_token")
+                    if provider_access_token:
+                        is_codex = provider_name == "openai-codex" or bool(_jwt_chatgpt_account_id(str(provider_access_token)))
+                        base_url = provider.get("base_url") if isinstance(provider.get("base_url"), str) else None
+                        return str(provider_access_token), f"{auth_file} providers.{provider_name}.tokens.access_token", is_codex, base_url or ("https://chatgpt.com/backend-api/codex" if is_codex else None)
+
+        credential_pool = data.get("credential_pool") or {}
+        if isinstance(credential_pool, dict):
+            for provider_name in ("openai-codex", "openai"):
+                entries = credential_pool.get(provider_name) or []
+                if isinstance(entries, list):
+                    for index, entry in enumerate(entries):
+                        if isinstance(entry, dict):
+                            pool_access_token = entry.get("access_token")
+                            if pool_access_token:
+                                is_codex = provider_name == "openai-codex" or bool(_jwt_chatgpt_account_id(str(pool_access_token)))
+                                base_url = entry.get("base_url") if isinstance(entry.get("base_url"), str) else None
+                                return str(pool_access_token), f"{auth_file} credential_pool.{provider_name}[{index}].access_token", is_codex, base_url or ("https://chatgpt.com/backend-api/codex" if is_codex else None)
     raise Image2Error(
         "No OpenAI credential found. Set OPENAI_API_KEY, OPENAI_ACCESS_TOKEN, "
-        "CODEX_AUTH_FILE, or log in with Codex so ~/.codex/auth.json exists."
+        "HERMES_AUTH_FILE, CODEX_AUTH_FILE, or log in with Codex so ~/.codex/auth.json exists."
     )
-
 
 def validate_images(paths: list[str]) -> list[Path]:
     image_paths: list[Path] = []
@@ -269,6 +336,113 @@ def extract_error_message(raw_error: str) -> str | None:
     return str(error) if error else None
 
 
+def codex_size_from_args(args: argparse.Namespace) -> str:
+    if args.size:
+        return args.size
+    return "1024x1024"
+
+
+def image_path_to_data_url(path: Path) -> str:
+    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{content_type};base64,{encoded}"
+
+
+def build_codex_payload(prompt: str, args: argparse.Namespace, images: list[Path]) -> dict:
+    content: list[dict] = [{"type": "input_text", "text": prompt}]
+    for path in images:
+        content.append({"type": "input_image", "image_url": image_path_to_data_url(path)})
+
+    tool: dict[str, str | int] = {
+        "type": "image_generation",
+        "model": args.model,
+        "size": codex_size_from_args(args),
+        "quality": args.quality or "high",
+        "output_format": args.output_format or "png",
+        "background": "opaque",
+        "partial_images": 1,
+    }
+
+    return {
+        "model": "gpt-5.4",
+        "store": False,
+        "instructions": (
+            "You are an assistant that must fulfill image generation requests "
+            "by using the image_generation tool when provided."
+        ),
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": content,
+        }],
+        "tools": [tool],
+        "tool_choice": {
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "image_generation"}],
+        },
+    }
+
+
+def find_codex_images(obj) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, dict):
+        if obj.get("type") == "image_generation_call" and isinstance(obj.get("result"), str):
+            found.append(obj["result"])
+        for key in ("result", "b64_json", "image_b64", "partial_image_b64"):
+            value = obj.get(key)
+            if isinstance(value, str) and len(value) > 100:
+                found.append(value)
+        for value in obj.values():
+            found.extend(find_codex_images(value))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(find_codex_images(item))
+    return found
+
+
+def request_codex_responses(api_base: str, token: str, prompt: str, args: argparse.Namespace, images: list[Path]) -> dict:
+    url = f"{api_base.rstrip('/')}/responses"
+    payload = build_codex_payload(prompt, args, images)
+    payload["stream"] = True
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers=codex_headers(token),
+    )
+
+    found: list[str] = []
+    try:
+        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[len("data:"):].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                found.extend(find_codex_images(event))
+    except urllib.error.HTTPError as exc:
+        raw_error = exc.read().decode("utf-8", errors="replace")
+        message = extract_error_message(raw_error) or raw_error
+        raise Image2Error(f"OpenAI API returned HTTP {exc.code}: {message}") from exc
+    except urllib.error.URLError as exc:
+        raise Image2Error(f"OpenAI API request failed: {exc}") from exc
+
+    deduped = list(dict.fromkeys(found))
+    # Codex streaming can emit multiple partial images before the final image.
+    # This script writes one output file for a Codex request, so keep the last
+    # image payload observed (the final/best version when present).
+    if len(deduped) > 1:
+        deduped = [deduped[-1]]
+    return {"data": [{"b64_json": value} for value in deduped]}
+
+
 def build_common_options(args: argparse.Namespace) -> dict:
     payload: dict[str, str | int] = {"model": args.model}
     if args.size:
@@ -313,14 +487,17 @@ def main() -> int:
     args = parse_args()
     prompt = read_prompt(args)
     images = validate_images(args.image)
-    token, token_source = resolve_token()
-    api_base = args.api_base.rstrip("/")
+    token, token_source, is_codex_oauth, codex_base_url = resolve_token()
+    api_base = (codex_base_url if is_codex_oauth and codex_base_url else args.api_base).rstrip("/")
     is_edit = bool(images)
-    endpoint = "/images/edits" if is_edit else "/images/generations"
+    if is_codex_oauth:
+        endpoint = "/responses"
+    else:
+        endpoint = "/images/edits" if is_edit else "/images/generations"
     url = f"{api_base}{endpoint}"
 
     if args.dry_run:
-        mode = "edit" if is_edit else "generate"
+        mode = "codex-responses" if is_codex_oauth else ("edit" if is_edit else "generate")
         print(f"mode: {mode}")
         print(f"endpoint: {url}")
         print(f"model: {args.model}")
@@ -328,7 +505,12 @@ def main() -> int:
         print(f"credential_source: {token_source}")
         return 0
 
-    if is_edit:
+    if is_codex_oauth:
+        if args.n != 1:
+            raise Image2Error("Codex OAuth image generation supports --n 1 only.")
+        response = request_codex_responses(api_base, token, prompt, args, images)
+        out_paths = output_paths(args.out, 1, args.output_format)
+    elif is_edit:
         fields = [("prompt", prompt)]
         fields.extend((name, str(value)) for name, value in build_common_options(args).items())
         field_name = "image[]" if len(images) > 1 else "image"

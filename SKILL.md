@@ -46,14 +46,19 @@ The script resolves credentials in this order:
 
 1. `OPENAI_API_KEY`
 2. `OPENAI_ACCESS_TOKEN`
-3. `CODEX_AUTH_FILE`
-4. `CODEX_HOME/auth.json`
-5. `~/.codex/auth.json`
+3. `HERMES_AUTH_FILE`
+4. `CODEX_AUTH_FILE`
+5. `CODEX_HOME/auth.json`
+6. `/opt/data/auth.json` (Hermes Agent/OpenAI Codex auth)
+7. `/opt/hermes/auth.json`
+8. `~/.codex/auth.json`
 
-For Codex auth files, it reads `OPENAI_API_KEY` if present, otherwise `tokens.access_token`.
+For Codex auth files, it reads `OPENAI_API_KEY` if present, otherwise `tokens.access_token`, `providers.openai-codex.tokens.access_token`, `providers.openai.tokens.access_token`, `credential_pool.openai-codex[*].access_token`, or `credential_pool.openai[*].access_token`.
 Never print or paste token values into chat, logs, filenames, or generated files.
 
-If Codex auth is rejected with 401, ask the user to refresh their Codex login or provide `OPENAI_API_KEY`.
+When troubleshooting auth, run the script with `--dry-run` first. If the credential source is Hermes/OpenAI Codex OAuth, dry-run should show `mode: codex-responses` and endpoint `https://chatgpt.com/backend-api/codex/responses`; the script routes through the Codex Responses API image_generation tool instead of `/v1/images/generations`.
+
+More details: `references/hermes-codex-auth.md`.
 
 ## Notes
 
