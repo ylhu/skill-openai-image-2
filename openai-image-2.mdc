@@ -1,0 +1,14 @@
+---
+description: Use for any request to generate an image with OpenAI GPT Image 2, from prompts and optional reference images.
+alwaysApply: false
+---
+
+Use `openai-image-2/SKILL.md` as the canonical instructions. Prefer the bundled Python script:
+
+```bash
+python openai-image-2/scripts/openai_image_2.py --prompt "..." --out output.png
+python openai-image-2/scripts/openai_image_2.py --prompt "..." --image ref1.png --image ref2.jpg --out output.png
+```
+
+Use the official API model ID `gpt-image-2` even if the user says `chatgpt-image-2`.
+The script uses `OPENAI_API_KEY`, `OPENAI_ACCESS_TOKEN`, or Codex auth from `~/.codex/auth.json`.

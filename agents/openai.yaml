@@ -1,0 +1,4 @@
+interface:
+  display_name: "OpenAI Image 2"
+  short_description: "Generate and edit images with OpenAI Image 2"
+  default_prompt: "Use $openai-image-2 to generate an image from a prompt or reference images."
